@@ -18,18 +18,18 @@ import psycopg2
 @dataclass(frozen=True)
 class Config:
     s3_bucket: str
-    s3_prefix: str  # e.g. "saas-exports"
+    s3_prefix: str  # e.g. "saas-export"
     batch_date: str  # "YYYY-MM-DD"
     pg_dsn: str
 
-    # Optional: AWS auth profile (ignored if using MinIO)
+    # Optional: AWS auth profile (ignored with a local S3)
     aws_profile: str | None = None
 
-    # Optional (for MinIO / custom S3)
+    # Optional (local S3-compatible store / custom S3)
     s3_endpoint_url: str | None = None
     aws_region: str | None = None
 
-    # Optional: MinIO typically needs path-style addressing
+    # Optional: local S3 stores typically need path-style addressing
     s3_force_path_style: bool = False
 
     # Optional: verbose prints
@@ -56,7 +56,7 @@ def build_s3_client(cfg: Config):
     """
     Supports:
     - AWS: default credentials OR a named profile (AWS_PROFILE / aws_profile)
-    - MinIO: set S3_ENDPOINT_URL + credentials via env (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)
+    - Local S3 (SeaweedFS, MinIO...): set S3_ENDPOINT_URL + credentials via env (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)
     """
     session_kwargs = {}
     if cfg.aws_profile:
@@ -70,7 +70,7 @@ def build_s3_client(cfg: Config):
     if cfg.s3_endpoint_url:
         client_kwargs["endpoint_url"] = cfg.s3_endpoint_url
 
-    # MinIO often requires path-style addressing
+    # Local S3 stores often require path-style addressing
     if cfg.s3_force_path_style:
         from botocore.config import Config as BotoConfig
 
@@ -116,30 +116,45 @@ def sha256_bytes(data: bytes) -> str:
     return h.hexdigest()
 
 
-def count_csv_rows(data: bytes) -> int:
-    # Approx: header + one row per line (OK for typical CSV without embedded newlines)
-    lines = data.splitlines()
-    return max(0, len(lines) - 1)
-
-
 def ensure_staging_schema(conn):
     with conn.cursor() as cur:
         cur.execute("CREATE SCHEMA IF NOT EXISTS staging;")
     conn.commit()
 
 
-def copy_csv_bytes_to_postgres(conn, table: str, csv_bytes: bytes, truncate: bool):
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0, tzinfo=None).isoformat() + "Z"
+
+
+def copy_csv_bytes_to_postgres(conn, table: str, csv_bytes: bytes, truncate: bool, batch_date: str) -> int:
     """
-    Loads CSV bytes into Postgres using COPY for speed.
+    Loads CSV bytes into Postgres using COPY for speed. Returns the number of rows loaded.
+
+    FULL   => TRUNCATE + COPY (the file is a complete snapshot)
+    APPEND => the rows of this batch_date are deleted first, then loaded again:
+              replaying the same batch never duplicates rows.
+    The whole table load is one transaction: on error nothing is kept.
     """
     import io
 
-    with conn.cursor() as cur:
-        if truncate:
-            cur.execute(f"TRUNCATE {table};")
-        bio = io.BytesIO(csv_bytes)
-        cur.copy_expert(f"COPY {table} FROM STDIN WITH (FORMAT CSV, HEADER TRUE)", bio)
-    conn.commit()
+    header = csv_bytes.split(b"\n", 1)[0].decode("utf-8-sig").strip()
+    columns = ", ".join(f'"{c.strip()}"' for c in header.split(","))
+
+    try:
+        with conn.cursor() as cur:
+            if truncate:
+                cur.execute(f"TRUNCATE {table};")
+            else:
+                cur.execute(f"DELETE FROM {table} WHERE batch_date = %s;", (batch_date,))
+            cur.copy_expert(f"COPY {table} ({columns}) FROM STDIN WITH (FORMAT CSV, HEADER TRUE)", io.BytesIO(csv_bytes))
+            rows = cur.rowcount
+            if not truncate:
+                cur.execute(f"UPDATE {table} SET batch_date = %s WHERE batch_date IS NULL;", (batch_date,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return rows
 
 
 def move_s3_object(s3, bucket: str, src_key: str, dst_key: str):
@@ -151,7 +166,7 @@ def move_s3_object(s3, bucket: str, src_key: str, dst_key: str):
 def main():
     cfg = Config(
         s3_bucket=os.environ["S3_BUCKET"],
-        s3_prefix=os.environ.get("S3_PREFIX", "saas-exports"),
+        s3_prefix=os.environ.get("S3_PREFIX", "saas-export"),
         batch_date=os.environ["BATCH_DATE"],  # "YYYY-MM-DD"
         pg_dsn=os.environ["PG_DSN"],
         aws_profile=os.environ.get("AWS_PROFILE") or None,
@@ -161,8 +176,10 @@ def main():
         verbose=os.environ.get("VERBOSE", "true").lower() == "true",
     )
 
+    dt.date.fromisoformat(cfg.batch_date)  # fail fast on a malformed BATCH_DATE
+
     run_id = str(uuid.uuid4())
-    started_at = dt.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    started_at = utc_now_iso()
 
     log(cfg, "=== Phase 1: S3 -> PostgreSQL Staging ===")
     log(cfg, f"Run ID: {run_id}")
@@ -222,17 +239,17 @@ def main():
             data = obj["Body"].read()
 
             checksum = sha256_bytes(data)
-            rows = count_csv_rows(data)
 
-            log(cfg, f"     Loading into {table} ({'TRUNCATE+COPY' if is_full else 'APPEND COPY'}) | rows~{rows}")
-            copy_csv_bytes_to_postgres(conn, table, data, truncate=is_full)
+            log(cfg, f"     Loading into {table} ({'TRUNCATE+COPY' if is_full else 'REPLACE BATCH + COPY'})")
+            rows = copy_csv_bytes_to_postgres(conn, table, data, truncate=is_full, batch_date=cfg.batch_date)
+            log(cfg, f"     {rows} row(s) loaded")
 
             manifest_files.append({
                 "s3_key": key,
                 "relative_path": rel,
                 "target_table": table,
                 "load_mode": mode,
-                "rows_loaded_estimate": rows,
+                "rows_loaded": rows,
                 "sha256": checksum,
             })
             loaded_count += 1
@@ -243,7 +260,7 @@ def main():
         log(cfg, f"Loaded {loaded_count} file(s) into staging.")
         log(cfg, "")
 
-        finished_at = dt.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+        finished_at = utc_now_iso()
 
         # 4) Create manifest
         log(cfg, "[4/5] Writing manifest to S3...")

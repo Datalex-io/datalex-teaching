@@ -2,8 +2,8 @@ CREATE OR REPLACE PROCEDURE dw.sp_seed_dim_feature()
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  TRUNCATE TABLE dw.dim_feature CASCADE;
-
+  -- Reference data maintained by hand. Upsert, never TRUNCATE: the fact table references
+  -- dim_feature, so truncating it (CASCADE) would also empty the facts.
   INSERT INTO dw.dim_feature(feature_id, name, category, introduced_at)
   VALUES
     -- Editor
@@ -31,6 +31,9 @@ BEGIN
     ('f011', 'Audit Logs', 'Governance', '2024-11-08 00:00:00'),
     ('f016', 'Data Ownership', 'Governance', '2024-11-27 00:00:00'),
     ('f017', 'Compliance Reports', 'Governance', '2024-12-17 00:00:00')
-  ON CONFLICT (feature_id) DO NOTHING;
+  ON CONFLICT (feature_id) DO UPDATE SET
+    name = EXCLUDED.name,
+    category = EXCLUDED.category,
+    introduced_at = EXCLUDED.introduced_at;
 END;
 $$;

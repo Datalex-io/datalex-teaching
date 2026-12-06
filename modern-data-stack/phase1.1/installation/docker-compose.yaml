@@ -1,5 +1,8 @@
-version: "3.9"
-
+# Lab environment for phase 1.1: PostgreSQL + pgAdmin + a local S3-compatible object store.
+#
+# The object store is SeaweedFS ("weed mini" = everything in one container). It replaces MinIO,
+# whose community Docker images are no longer published. From the laptop it is reachable exactly
+# like before:  S3 API http://localhost:9000  |  admin UI http://localhost:9001
 services:
   pgdatabase:
     container_name: pgdatabase-xb0
@@ -10,6 +13,7 @@ services:
       POSTGRES_PASSWORD: postgres
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # executed ONLY when the pgdata volume is created (first start, or after `docker compose down -v`)
       - ./initdb:/docker-entrypoint-initdb.d
     ports:
       - "5432:5432"
@@ -22,44 +26,45 @@ services:
     ports:
       - "8080:80"
 
-  minio:
-    image: minio/minio:latest
-    container_name: minio
-    command: server /data --console-address ":9001"
+  s3:
+    image: chrislusf/seaweedfs:4.47
+    container_name: s3
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      # local-only credentials (kept identical to the previous MinIO setup so phase 2 keeps working)
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      S3_BUCKET: eseo-modern-data-stack-phase1   # created at first start
     volumes:
-      - miniodata:/data
+      - s3data:/data
     ports:
-      - "9000:9000"   # S3 API
-      - "9001:9001"   # Console
+      - "9000:8333"    # S3 API
+      - "9001:23646"   # admin UI (browse buckets and objects)
 
-  minio_init:
-    image: minio/mc:latest
-    container_name: minio_init
+  # One-shot job: uploads ./seed into the bucket, then exits.
+  # Re-run it any time to put the CSV files back in incoming/:  docker compose run --rm s3_init
+  s3_init:
+    image: amazon/aws-cli
+    container_name: s3_init
     depends_on:
-      - minio
+      - s3
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_DEFAULT_REGION: us-east-1
       BUCKET_NAME: eseo-modern-data-stack-phase1
-      LOCAL_SEED_DIR: /seed
+      S3_ENDPOINT: http://s3:8333
     volumes:
       - ./seed:/seed:ro
     entrypoint: >
       /bin/sh -c "
-      echo 'Waiting for MinIO...' ;
-      until mc alias set local http://minio:9000 $$MINIO_ROOT_USER $$MINIO_ROOT_PASSWORD 2>/dev/null; do
-        sleep 1;
-      done;
-      echo 'Creating bucket (if not exists)...' ;
-      mc mb -p local/$$BUCKET_NAME || true ;
-      echo 'Uploading seed folder to bucket...' ;
-      mc mirror --overwrite $$LOCAL_SEED_DIR local/$$BUCKET_NAME ;
-      echo '✅ MinIO seeded successfully.' ;
+      echo 'Waiting for the S3 endpoint...' ;
+      until aws --endpoint-url $$S3_ENDPOINT s3 ls >/dev/null 2>&1; do sleep 2; done ;
+      aws --endpoint-url $$S3_ENDPOINT s3 mb s3://$$BUCKET_NAME 2>/dev/null || true ;
+      echo 'Uploading the seed folder to the bucket...' ;
+      aws --endpoint-url $$S3_ENDPOINT s3 sync /seed s3://$$BUCKET_NAME/ --exclude '.DS_Store' --exclude '*/.DS_Store' ;
+      echo 'S3 bucket seeded.' ;
       "
 
 volumes:
   pgdata:
-  miniodata:
+  s3data:

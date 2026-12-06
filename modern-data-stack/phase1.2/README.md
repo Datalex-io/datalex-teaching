@@ -99,7 +99,7 @@ Ce script simule un **référentiel métier stable**.
 
 - Génère automatiquement la **dimension date**
 - Une ligne par jour
-- `date_sk = date_id`
+- Clé : `date_id` (entier `YYYYMMDD`)
 - Dimension indispensable pour toute analyse temporelle
 
 Script exécuté **avant le chargement des faits**.
@@ -125,7 +125,7 @@ Toute la logique métier est centralisée ici.
 
 ### `06_run_day1_day2.sql`
 
-- Simule l’exécution du pipeline sur **plusieurs jours**
+- Exécute le pipeline **jour par jour** (le staging doit être chargé pour le jour demandé avant chaque `CALL`)
 - Permet de tester :
   - les SCD
   - l’idempotence
@@ -148,9 +148,10 @@ Très utile pour la compréhension du cycle de vie des données.
 
 ### 2. Surrogate keys
 
-- Toutes les dimensions utilisent des `*_sk`
-- Les tables de faits ne stockent **que des SK**
-- Les identifiants métier restent dans les dimensions
+- Toutes les dimensions utilisent des `*_sk` (`date_id` pour la date)
+- La table de faits référence les dimensions **uniquement par leurs SK**
+- `usage_id` reste dans le fait comme **dimension dégénérée** : c'est l'identifiant de l'événement, il sert de clé d'upsert
+- La première version SCD2 d'un user démarre au `1900-01-01` : un événement arrivé en retard retrouve quand même son user
 
 ---
 
@@ -171,6 +172,45 @@ Très utile pour la compréhension du cycle de vie des données.
 5. `04_sp_build_dim_date.sql`
 6. `05_sp_load_staging_to_dw.sql`
 7. `06_run_day1_day2.sql`
+
+---
+
+## ▶️ Dérouler les trois jours
+
+Les scripts `00` à `05` s'exécutent une fois, dans l'ordre. Ensuite, pour chaque jour :
+
+1. charger le staging avec le script de la phase 1.1 (`BATCH_DATE=2025-01-01`, puis `2025-01-02`, puis `2025-01-03`) ;
+2. appeler la procédure pour le même jour : `CALL dw.sp_load_staging_to_dw('2025-01-01');`
+
+`CALL dw.sp_seed_dim_feature();` s'exécute une fois avant le premier chargement (il peut être rejoué sans risque).
+
+### Résultats attendus
+
+| Après | `dim_tenant` | `dim_user` (versions / courantes) | `dim_date` | `fact_feature_usage` | Rejets du run |
+|---|---|---|---|---|---|
+| Jour 1 | 12 | 138 / 138 | 1 | 2186 | 25 |
+| Jour 2 | 13 | 144 / 140 | 2 | 2984 | 29 |
+| Jour 3 | 13 | 147 / 141 | 3 | 3782 | 33 |
+
+`dim_feature` : 18 lignes. Faits par jour après le jour 3 : 2187 / 798 / 797 (utilisateurs actifs : 91 / 94 / 91).
+
+SCD2 : après le jour 3, 5 users ont un historique, dont un avec 3 versions.
+`Tenant_03` passe de `pro` à `enterprise` au jour 2 sans historique (SCD1).
+
+Rejouer un jour déjà chargé ne change aucun de ces chiffres : seules les tables `dq.*` reçoivent un nouveau run.
+La procédure relit tout le staging à chaque appel : les rejets des jours précédents sont donc recomptés dans chaque run.
+
+---
+
+## 🛠️ Dépannage
+
+| Message | Cause et correction |
+|---|---|
+| `procedure dw.sp_seed_dim_feature() does not exist` | Le script `03` n'a pas été exécuté |
+| `relation "staging.user" does not exist` | La phase 1.1 n'est pas en place : voir son README |
+| 0 ligne dans `fact_feature_usage` | Le staging est vide : charger le jour avec le script de la phase 1.1 |
+| Le jour 2 ne crée aucune nouvelle version dans `dim_user` | Le staging contient encore le jour 1 : relancer le chargement avec `BATCH_DATE=2025-01-02` |
+| `dq.etl_run` ne contient pas de ligne `failed` après une erreur | Normal : une erreur annule toute la transaction, y compris la ligne du run. L'échec est tracé par l'orchestrateur (chapitre Kestra) |
 
 ---
 

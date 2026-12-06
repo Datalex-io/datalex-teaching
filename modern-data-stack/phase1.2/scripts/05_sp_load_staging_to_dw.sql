@@ -8,9 +8,20 @@ DECLARE
   v_rejected BIGINT;
   v_min_date DATE;
   v_max_date DATE;
+  v_cnt BIGINT;
+  v_tmp TEXT;
+  v_user_rows BIGINT := 0;
 BEGIN
-  INSERT INTO dq.etl_run(run_id, pipeline_name, batch_date, status)
-  VALUES (v_run_id, v_pipeline, p_batch_date, 'running');
+  INSERT INTO dq.etl_run(run_id, pipeline_name, batch_date, started_at, status)
+  VALUES (v_run_id, v_pipeline, p_batch_date, clock_timestamp(), 'running');
+
+  -- Temp tables live until the end of the session: drop leftovers so that several CALLs
+  -- can run in the same transaction (pgAdmin "run script", psql -1, orchestrators...).
+  FOREACH v_tmp IN ARRAY ARRAY['tmp_user_latest','tmp_user_current','tmp_user_new','tmp_user_changed','tmp_user_unchanged'] LOOP
+    IF to_regclass('pg_temp.' || v_tmp) IS NOT NULL THEN
+      EXECUTE 'DROP TABLE pg_temp.' || v_tmp;
+    END IF;
+  END LOOP;
 
   -------------------------------------------------------------------
   -- Audit staging counts
@@ -22,7 +33,7 @@ BEGIN
   INSERT INTO dq.audit_checks VALUES (v_run_id, 'staging_count', 'staging.user', 'rows_in_staging', v_rows, NULL, NOW());
 
   SELECT COUNT(*) INTO v_rows FROM staging.feature_usage;
-  INSERT INTO dq.audit_checks VALUES (v_run_id, 'staging_count', 'staging.feature', 'rows_in_staging', v_rows, NULL, NOW());
+  INSERT INTO dq.audit_checks VALUES (v_run_id, 'staging_count', 'staging.feature_usage', 'rows_in_staging', v_rows, NULL, NOW());
 
   -------------------------------------------------------------------
   -- DIM TENANT (SCD1)
@@ -38,7 +49,7 @@ BEGIN
   WITH ranked AS (
     SELECT
       t.*,
-      ROW_NUMBER() OVER (PARTITION BY t.tenant_id ORDER BY t.created_at DESC NULLS LAST) AS rn
+      ROW_NUMBER() OVER (PARTITION BY t.tenant_id ORDER BY t.created_at DESC NULLS LAST, (t.region IS NULL), (t.plan IS NULL), t.name) AS rn
     FROM staging.tenant t
     WHERE t.tenant_id IS NOT NULL
   ),
@@ -55,7 +66,7 @@ BEGIN
     FROM (
       SELECT
         t.*,
-        ROW_NUMBER() OVER (PARTITION BY t.tenant_id ORDER BY t.created_at DESC NULLS LAST) AS rn
+        ROW_NUMBER() OVER (PARTITION BY t.tenant_id ORDER BY t.created_at DESC NULLS LAST, (t.region IS NULL), (t.plan IS NULL), t.name) AS rn
       FROM staging.tenant t
       WHERE t.tenant_id IS NOT NULL
     ) x
@@ -92,9 +103,10 @@ BEGIN
       u.*,
       ROW_NUMBER() OVER (
         PARTITION BY u.user_id
-        ORDER BY u.last_login_at DESC NULLS LAST, u.created_at DESC NULLS LAST
+        ORDER BY (dt0.tenant_id IS NULL), u.last_login_at DESC NULLS LAST, u.created_at DESC NULLS LAST, (u.email IS NULL OR u.email !~ '^[^@ ]+@[^@ ]+$'), u.email
       ) AS rn
     FROM staging.user u
+    LEFT JOIN dw.dim_tenant dt0 ON dt0.tenant_id = u.tenant_id
     WHERE u.user_id IS NOT NULL
   ),
   dups AS (
@@ -115,7 +127,7 @@ BEGIN
 
   -- Build the "latest" row per user_id for this batch and compute the SCD2 hash
   -- Hash tracks: tenant_id + email + role
-  CREATE TEMP TABLE tmp_user_latest ON COMMIT DROP AS
+  CREATE TEMP TABLE tmp_user_latest AS
   SELECT
     x.user_id,
     x.tenant_id,
@@ -133,9 +145,10 @@ BEGIN
       u.*,
       ROW_NUMBER() OVER (
         PARTITION BY u.user_id
-        ORDER BY u.last_login_at DESC NULLS LAST, u.created_at DESC NULLS LAST
+        ORDER BY (dt0.tenant_id IS NULL), u.last_login_at DESC NULLS LAST, u.created_at DESC NULLS LAST, (u.email IS NULL OR u.email !~ '^[^@ ]+@[^@ ]+$'), u.email
       ) AS rn
     FROM staging.user u
+    LEFT JOIN dw.dim_tenant dt0 ON dt0.tenant_id = u.tenant_id
     WHERE u.user_id IS NOT NULL
   ) x
   WHERE x.rn = 1;
@@ -151,34 +164,44 @@ BEGIN
     );
 
   -- Current "active" version in DW
-  CREATE TEMP TABLE tmp_user_current ON COMMIT DROP AS
+  CREATE TEMP TABLE tmp_user_current AS
   SELECT *
   FROM dw.dim_user
   WHERE is_current = TRUE;
 
   -- Split into NEW / CHANGED / UNCHANGED sets
-  CREATE TEMP TABLE tmp_user_new ON COMMIT DROP AS
+  CREATE TEMP TABLE tmp_user_new AS
   SELECT l.*
   FROM tmp_user_latest l
   LEFT JOIN tmp_user_current c ON c.user_id = l.user_id
   WHERE c.user_id IS NULL;
 
-  CREATE TEMP TABLE tmp_user_changed ON COMMIT DROP AS
+  CREATE TEMP TABLE tmp_user_changed AS
   SELECT l.*, c.user_sk AS current_user_sk
   FROM tmp_user_latest l
   JOIN tmp_user_current c ON c.user_id = l.user_id
   WHERE c.scd_hash <> l.scd_hash;
 
-  CREATE TEMP TABLE tmp_user_unchanged ON COMMIT DROP AS
+  CREATE TEMP TABLE tmp_user_unchanged AS
   SELECT l.*, c.user_sk AS current_user_sk
   FROM tmp_user_latest l
   JOIN tmp_user_current c ON c.user_id = l.user_id
   WHERE c.scd_hash = l.scd_hash;
 
+  -- Same-day replay: the current version was opened by this very batch_date -> fix it in place (no new version)
+  UPDATE dw.dim_user d
+  SET tenant_id = ch.tenant_id, email = ch.email, role = ch.role, scd_hash = ch.scd_hash,
+      last_login_at = GREATEST(d.last_login_at, ch.last_login_at)
+  FROM tmp_user_changed ch
+  WHERE d.user_sk = ch.current_user_sk AND d.valid_from = p_batch_date;
+  GET DIAGNOSTICS v_cnt = ROW_COUNT; v_user_rows := v_user_rows + v_cnt;
+  DELETE FROM tmp_user_changed ch USING dw.dim_user d
+  WHERE d.user_sk = ch.current_user_sk AND d.valid_from = p_batch_date;
+
   -- Expire old versions for CHANGED users
   UPDATE dw.dim_user d
   SET
-    valid_to = p_batch_date - INTERVAL '1 day',
+    valid_to = p_batch_date - 1,
     is_current = FALSE
   FROM tmp_user_changed ch
   WHERE d.user_sk = ch.current_user_sk;
@@ -196,8 +219,10 @@ BEGIN
     p_batch_date, NULL, TRUE,
     scd_hash
   FROM tmp_user_changed;
+  GET DIAGNOSTICS v_cnt = ROW_COUNT; v_user_rows := v_user_rows + v_cnt;
 
-  -- Insert brand NEW users
+  -- Insert brand NEW users. Their first version is open-ended in the past (1900-01-01):
+  -- events dated before the batch date (late-arriving facts) still find their user.
   INSERT INTO dw.dim_user(
     user_id, tenant_id, email, role,
     created_at, last_login_at,
@@ -207,9 +232,10 @@ BEGIN
   SELECT
     user_id, tenant_id, email, role,
     created_at, last_login_at,
-    p_batch_date, NULL, TRUE,
+    DATE '1900-01-01', NULL, TRUE,
     scd_hash
   FROM tmp_user_new;
+  GET DIAGNOSTICS v_cnt = ROW_COUNT; v_user_rows := v_user_rows + v_cnt;
 
   -- Update-only fields for UNCHANGED users (no new version)
   UPDATE dw.dim_user d
@@ -221,7 +247,7 @@ BEGIN
 
 
   GET DIAGNOSTICS v_rows = ROW_COUNT;
-  INSERT INTO dq.audit_checks VALUES (v_run_id, 'load_dim', 'dw.dim_user', 'rows_inserted_or_updated', v_rows, NULL, NOW());
+  INSERT INTO dq.audit_checks VALUES (v_run_id, 'load_dim', 'dw.dim_user', 'versions_inserted_or_fixed', v_user_rows, NULL, NOW());
 
   -------------------------------------------------------------------
   -- DIM DATE: build based on actual used_at dates in staging
@@ -270,14 +296,12 @@ BEGIN
   FROM staging.feature_usage fu
   WHERE fu.duration_sec < 0;
 
-  -- Optional: reject unknown feature_id (reference data)
   INSERT INTO dq.rejected_rows(run_id, source_table, reject_reason, reject_severity, record_pk, record_payload)
-  SELECT v_run_id, 'staging.feature_usage', 'UNKNOWN_FEATURE_ID', 'error', fu.usage_id::TEXT, to_jsonb(fu)
+  SELECT v_run_id, 'staging.feature_usage', 'NULL_DURATION', 'error', COALESCE(fu.usage_id::TEXT,'(null)'), to_jsonb(fu)
   FROM staging.feature_usage fu
-  LEFT JOIN dw.dim_feature df ON df.feature_id = fu.feature_id
-  WHERE fu.usage_id IS NOT NULL
-    AND fu.feature_id IS NOT NULL AND fu.feature_id <> ''
-    AND df.feature_id IS NULL;
+  WHERE fu.duration_sec IS NULL;
+
+  -- Unknown feature_id / tenant / user are rejected once, after the load, by the FK check below.
 
   -- Optional: reject if no SCD2 user match (covers missing user or gap in validity range)
   -- We'll compute during join and reject those rows.
@@ -404,13 +428,11 @@ BEGIN
   INSERT INTO dq.audit_checks VALUES (v_run_id, 'dq_summary', 'dq.rejected_rows', 'rows_rejected', v_rejected, (v_rejected = 0), NOW());
 
   UPDATE dq.etl_run
-  SET finished_at = NOW(), status = 'success'
+  SET finished_at = clock_timestamp(), status = 'success'
   WHERE run_id = v_run_id;
 
-EXCEPTION WHEN OTHERS THEN
-  UPDATE dq.etl_run
-  SET finished_at = NOW(), status = 'failed', comment = SQLERRM
-  WHERE run_id = v_run_id;
-  RAISE;
+  -- No EXCEPTION block on purpose: if anything fails, PostgreSQL rolls back the whole CALL,
+  -- including the 'running' row above. A 'failed' status cannot be saved from inside the
+  -- transaction that failed: recording failures is the orchestrator's job (see the Kestra chapter).
 END;
 $$;
