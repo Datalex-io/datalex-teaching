@@ -5,6 +5,12 @@
 .env.test.local
 .env.production.local
 
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
 # Misc
 .DS_Store
 *.pem

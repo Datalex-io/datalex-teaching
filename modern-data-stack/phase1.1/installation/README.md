@@ -24,7 +24,7 @@ Une fois connecté, vous pourrez gérer vos bases de données PostgreSQL facilem
 
 Une fois sur l’interface, vous pouvez vous connecter au serveur PostgreSQL:
 - Faites un clic droit sur l’onglet “Servers”, puis sélectionnez “Register”, puis “Server”.
-- Dans l’onglet “General”, mettez le nom que vous souhaitez à votre connexion (par exemple dvdrental_server).
+- Dans l’onglet “General”, mettez le nom que vous souhaitez à votre connexion (par exemple eseo_server).
 - Dans l’onglet “Connection”, remplissez les informations suivantes:
   - Host name / address: `pgdatabase-xb0`
   - Port: 5432 (si vous n’avez pas changé la valeur par défaut)
@@ -32,4 +32,34 @@ Une fois sur l’interface, vous pouvez vous connecter au serveur PostgreSQL:
   - Username: `postgres`
   - Password: `postgres`
 
-Votre SGBD est désormais connecté, vous devriez voir apparaître votre serveur dvdrental_server dans la rubrique “Server”, tel que précisé ci-dessous.
+Votre SGBD est désormais connecté, vous devriez voir apparaître votre serveur eseo_server dans la rubrique “Server”, tel que précisé ci-dessous.
+
+La base du cours s'appelle `eseo` ; le schéma `staging` et ses quatre tables sont créés automatiquement au premier démarrage.
+
+## Stockage objet local (S3)
+
+Le fichier Docker Compose démarre aussi un stockage objet compatible S3 (SeaweedFS), alimenté automatiquement avec le contenu du dossier `seed/` :
+
+- **API S3 :** `http://localhost:9000`
+- **Interface d'administration :** `http://localhost:9001` (pour parcourir le bucket)
+- **Bucket :** `eseo-modern-data-stack-phase1`
+- **Identifiants :** `minioadmin` / `minioadmin` (usage local uniquement)
+
+Vérifier que le bucket est alimenté :
+
+```sh
+docker compose logs s3_init
+```
+
+## Repartir de zéro
+
+```sh
+docker compose down -v      # supprime la base et le bucket
+docker compose up -d
+```
+
+Pour remettre uniquement les fichiers CSV dans `incoming/` (après un traitement qui les a archivés) :
+
+```sh
+docker compose run --rm s3_init
+```
